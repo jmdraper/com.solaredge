@@ -32,6 +32,8 @@ const { isDeepStrictEqual } = require('node:util');
 const { manifest, loadDriver } = require('./harness');
 const ModbusClient = require('../lib/ModbusClient');
 const pointMap = require('../lib/solarEdgePointMap');
+const evidence = require('../lib/remoteEvidence'); // fork only
+const { fromRuns } = require('../lib/registerCapture');
 
 const ROOT = path.join(__dirname, '..');
 const FIXTURES = path.join(__dirname, 'fixtures', 'modbus');
@@ -399,6 +401,51 @@ const CASES = [
         const foreign = holding.writes.filter((address) => !REMOTE_WRITES.includes(address));
         check(!foreign.length, `${name}: wrote outside remote control: ${foreign.map((a) => a.toString(16))}`);
         delete holding.writes; // eslint-disable-line no-param-reassign
+      },
+    },
+  },
+  {
+    // fork only: the evidence a supervised session leaves in the log (lib/remoteEvidence.js)
+    dump: 'issue944_u1',
+    battery_modbus: [{}],
+    scenario: {
+      battery_modbus: async ({ device, holding, name }) => {
+        const own = device.client;
+        device.client = evidence.recording(own.forUnit(1), device); // eslint-disable-line no-param-reassign
+        const logged = [];
+        device.log = (...args) => logged.push(args.join(' ')); // eslint-disable-line no-param-reassign
+        await setOverride(device, true);
+        await act(device, { target_power: 1000 });
+        holding[0xe00d] = 0; // eslint-disable-line no-param-reassign
+        await device.keepAlive();
+        await act(device, { target_power_mode: 'self_use' });
+        await device.keepAlive(); // writes nothing: not logged
+        await act(device, { target_power_mode: 'force_discharge' });
+        await setOverride(device, false);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 100); // the read-backs (READ_BACK, immediate in the harness)
+        });
+        device.client = own; // eslint-disable-line no-param-reassign
+
+        const { entries, errors } = evidence.parseLog(logged.join('\n'));
+        check(!errors.length, `${name}: evidence ${errors.join(', ')}`);
+        const sessions = entries.filter((entry) => entry.name === 'remoteSession').map((entry) => entry.value);
+        check(sessions.map((s) => s.phase).join() === 'start,end', `${name}: sessions ${sessions.map((s) => s.phase)}`);
+        check(sessions.every((s) => s.settings?.[0xe000] && s.settings?.[0xf142] && 'firmware' in s.battery),
+          `${name}: session settings ${JSON.stringify(sessions[0])}`);
+        const commands = entries.filter((entry) => entry.name === 'remoteCommand').map((entry) => entry.value);
+        check(commands.map((c) => c.kind).join() === 'write,keepAlive,write,write,overrideOff', `${name}: commands ${commands.map((c) => c.kind)}`);
+        const [charge, keepAlive, , discharge, off] = commands;
+        const written = (command) => command.writes.map((write) => write.address).join();
+        check(charge.setpoint === 1000 && written(charge) === 'e00a,e004,e00b,e00e,e00d', `${name}: charge ${charge.setpoint} ${written(charge)}`);
+        const before = fromRuns(charge.before);
+        check([0xe000, 0xe002, 0xe003, 0xf104, 0xf105, 0xf142, 0xf143, 0xe00a].every((address) => before.has(address)) && before.get(0xe004) === 2,
+          `${name}: charge before ${JSON.stringify(charge.before)}`);
+        check(charge.after.registers[0xe004] === '0004' && charge.after.registers[0xe00d] === '0003', `${name}: charge after ${JSON.stringify(charge.after)}`);
+        check(charge.after.soc === 95.2 && typeof charge.after.batteryPower === 'number', `${name}: read back ${JSON.stringify(charge.after)}`);
+        check(keepAlive.setpoint === 1000 && written(keepAlive) === 'e00b,e00e,e00d', `${name}: keep-alive ${keepAlive.setpoint} ${written(keepAlive)}`);
+        check(discharge.setpoint < 0 && discharge.mode === 'self_use', `${name}: discharge ${discharge.setpoint} from ${discharge.mode}`);
+        check(written(off) === 'e00d' && off.writes[0].words[0] === 1, `${name}: override off wrote ${JSON.stringify(off.writes)}`);
       },
     },
   },

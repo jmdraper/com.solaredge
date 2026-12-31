@@ -20,6 +20,7 @@ along with com.solaredge.  If not, see <http://www.gnu.org/licenses/>.
 'use strict';
 
 const ModbusDevice = require('../../lib/modbus_device');
+const evidence = require('../../lib/remoteEvidence'); // fork only
 
 module.exports = class SolarEdgeBatteryModbusDevice extends ModbusDevice {
 
@@ -43,9 +44,35 @@ module.exports = class SolarEdgeBatteryModbusDevice extends ModbusDevice {
   async onSettings(event) {
     if (this.base !== 0) return undefined;
     await super.onSettings(event);
-    if (!event.changedKeys.includes('remoteControlOverride') || event.newSettings.remoteControlOverride) return undefined;
-    return this.definition.overrideOff({ client: this.client, device: this })
-      .then((message) => message ?? undefined, (error) => this.error('override off failed:', error.message));
+    if (!event.changedKeys.includes('remoteControlOverride')) return undefined;
+    if (event.newSettings.remoteControlOverride) {
+      await evidence.session(this, 'start');
+      return undefined;
+    }
+    const message = await evidence.command(this, 'overrideOff', () => this.definition.overrideOff({ client: this.client, device: this }))
+      .then((answer) => answer ?? undefined, (error) => this.error('override off failed:', error.message));
+    await evidence.session(this, 'end');
+    return message;
+  }
+
+  // --- fork only: evidence of the battery control while the override is on (lib/remoteEvidence.js)
+
+  async connect() {
+    await super.connect();
+    if (this.client) this.client = evidence.recording(this.client, this);
+  }
+
+  async writeControl(control, values) {
+    if (!control.capabilities.includes('target_power_mode')) return super.writeControl(control, values);
+    return evidence.command(this, 'write', () => super.writeControl(control, values), values);
+  }
+
+  async keepAlive() {
+    return evidence.command(this, 'keepAlive', () => super.keepAlive());
+  }
+
+  async releaseControls(options) {
+    return evidence.command(this, 'release', () => super.releaseControls(options));
   }
 
   async setControl(values) {
